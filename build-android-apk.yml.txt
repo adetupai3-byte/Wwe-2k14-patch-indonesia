@@ -1,0 +1,104 @@
+name: Build WWE 2K14 Recomp Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_build:
+        description: "Build release APK (requires thirdparty/rexglue-sdk-src at pinned commit)"
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  build-apk:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify required repo folders (generated & thirdparty)
+        run: |
+          if (-not (Test-Path "thirdparty\rexglue-sdk-src\CMakeLists.txt")) {
+            Write-Error "Folder thirdparty\rexglue-sdk-src tidak ditemukan. Pastikan repositori penuh (bukan hanya source patch) sudah di-push."
+            exit 1
+          }
+          $genFiles = Get-ChildItem "generated" -Filter "*.cpp" -Recurse -ErrorAction SilentlyContinue
+          if (-not $genFiles) {
+            Write-Error "Tidak ada file C++ hasil recompile di folder generated\. Jalankan codegen/recompile dari default.xex terlebih dahulu."
+            exit 1
+          }
+
+      - name: Verify Indonesian translation tables
+        run: |
+          python tools\indonesian\check_translation.py
+
+      - name: Install Android SDK, Build-Tools 36, and NDK 29
+        run: |
+          $sdkRoot = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }
+          if (-not (Test-Path "$sdkRoot\cmdline-tools\latest\bin\sdkmanager.bat")) {
+            Write-Host "Downloading Android command-line tools..."
+            New-Item -ItemType Directory -Force "$sdkRoot\cmdline-tools" | Out-Null
+            $zip = "$env:TEMP\cmdline-tools.zip"
+            Invoke-WebRequest -Uri "https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath "$sdkRoot\cmdline-tools\tmp" -Force
+            Move-Item "$sdkRoot\cmdline-tools\tmp\cmdline-tools" "$sdkRoot\cmdline-tools\latest" -Force
+            Remove-Item "$sdkRoot\cmdline-tools\tmp", $zip -Recurse -Force
+          }
+          $sdkManager = "$sdkRoot\cmdline-tools\latest\bin\sdkmanager.bat"
+          "y`ny`ny`ny`ny`ny`ny`n" | & $sdkManager --sdk_root="$sdkRoot" --licenses | Out-Null
+          & $sdkManager --sdk_root="$sdkRoot" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
+          "ANDROID_SDK_ROOT=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          $ksDir = "$env:USERPROFILE\.android"
+          $ksPath = "$ksDir\wwe2k14-debug.jks"
+          if ($env:ANDROID_KEYSTORE_BASE64) {
+            New-Item -ItemType Directory -Force $ksDir | Out-Null
+            [IO.File]::WriteAllBytes($ksPath, [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64))
+            Write-Host "Restored keystore from ANDROID_KEYSTORE_BASE64 secret."
+          } else {
+            # build_apk.ps1 refuses to generate a new debug key if signing_fingerprint.txt has a SHA-256 hash.
+            if (Test-Path "tools\android\signing_fingerprint.txt") {
+              Remove-Item "tools\android\signing_fingerprint.txt" -Force
+              Write-Host "Removed signing_fingerprint.txt so build_apk.ps1 generates a fresh debug keystore."
+            }
+          }
+
+      - name: Configure and build Android SDK (arm64)
+        run: |
+          pwsh -NoProfile -File tools\android\build_sdk_android.ps1 -Run ci -Reconfigure
+
+      - name: Build game library, launcher, and APK
+        run: |
+          $argsList = @("-NoProfile", "-File", "tools\android\build_all.ps1", "-Run", "ci")
+          if ("${{ inputs.release_build }}" -eq "true") {
+            $argsList += "-Release"
+          }
+          pwsh @argsList
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wwe2k14-recomp-indonesian-apk
+          path: out\android\apk\*.apk
+          if-no-files-found: error
